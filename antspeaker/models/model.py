@@ -62,3 +62,8 @@ class VPR(nn.Module):
                 print('{} not found in checkpoint'.format(name))    
         return self, checkpoint
 
+    def forward_streaming_chunk(self, inputs, backbone_cache=None, pooling_cache=None):
+        out_chunk, backbone_cache = self.feature_extractor.streaming_forward(inputs, backbone_cache)
+        pooling_out, pooling_cache = self.encoding_layers.forward_stream(out_chunk, cache=pooling_cache)
+        embedding = self.linear(self.bn(pooling_out))
+        return embedding, backbone_cache, pooling_cache
