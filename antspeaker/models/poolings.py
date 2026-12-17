@@ -158,6 +158,50 @@ class ASTP(nn.Module):
         std = torch.sqrt(var.clamp(min=1e-7))
         return torch.cat([mean, std], dim=1)
 
+    def forward_stream(self, x, cache=None):
+        """
+        流式前向推理：基于 cache 缓存历史帧 logits，逐 chunk 计算全局 attention 统计量。
+        """
+        if len(x.shape) == 4:
+            # 4D (ResNet): 将通道和频率维度合并
+            x = x.reshape(x.shape[0], x.shape[1] * x.shape[2], x.shape[3])
+        assert len(x.shape) == 3, f"Expected 3D tensor, got {x.shape}"
+
+        # ---- 准备当前 chunk 的输入 ----
+        if self.global_context_att:
+            x_all = torch.cat([cache["x"], x], dim=-1) if cache is not None and "x" in cache and cache["x"] is not None else x
+            context_mean = torch.mean(x_all, dim=-1, keepdim=True).expand_as(x_all)
+            context_std = torch.sqrt(torch.var(x_all, dim=-1, keepdim=True) + 1e-7).expand_as(x_all)
+            x_in_current = torch.cat((x, context_mean[..., -x.size(-1):], context_std[..., -x.size(-1):]), dim=1)
+            h_current = torch.tanh(self.linear1(x_in_current))  # [B, bottleneck_dim, T_chunk]
+        else:
+            h_current = torch.tanh(self.linear1(x))  # [B, bottleneck_dim, T_chunk]
+            x_all = torch.cat([cache["x"], x], dim=-1) if cache is not None and "x" in cache and cache["x"] is not None else x
+
+        logits_current = self.linear2(h_current)  # [B, F, T_chunk]
+
+        # ---- 拼接历史 logits，全局 softmax ----
+        if cache is not None and "logits" in cache and cache["logits"] is not None:
+            logits_all = torch.cat([cache["logits"], logits_current], dim=-1)  # [B, F, T_prev + T_chunk]
+        else:
+            logits_all = logits_current
+
+        alpha_all = torch.softmax(logits_all, dim=2)  # [B, F, T_prev + T_chunk]
+
+        # ---- 加权统计（在所有已见帧上） ----
+        mean = torch.sum(alpha_all * x_all, dim=2)  # [B, F]
+        var = torch.sum(alpha_all * (x_all ** 2), dim=2) - mean ** 2
+        std = torch.sqrt(var.clamp(min=1e-7))
+        output = torch.cat([mean, std], dim=1)  # [B, 2*F]
+
+        # ---- 更新 cache：存 logits 而非 h，避免重复计算 linear2 ----
+        new_cache = {
+            "logits": logits_all.detach(),  # 保存所有已见帧的 logits
+            "x": x_all.detach(),            # 保存所有已见帧的原始特征
+        }
+
+        return output, new_cache
+    
     def get_out_dim(self):
         self.out_dim = 2 * self.input_dim
         return self.out_dim
